@@ -59,8 +59,31 @@ SYSTEM_PROMPT = (
     "Если отвечать не на что — дай одну полезную подсказку по теме."
 )
 
+NOTES_PROMPT = (
+    "Сделай конспект созвона по автоматической расшифровке (в ней бывают ошибки распознавания). "
+    "«Я» — пользователь, «Собеседник» — все остальные участники. Пиши кратко, на языке разговора, "
+    "строго по разделам:\n"
+    "Тема — одной строкой.\n"
+    "О чём договорились — пункты.\n"
+    "Кто что должен сделать — пункты «кто — что — срок» (срок, только если назван; "
+    "если исполнитель не ясен, так и напиши).\n"
+    "Открытые вопросы — если есть.\n"
+    "Без вступлений. Обычный текст без Markdown: без звёздочек и решёток, пункты начинай с «• ». "
+    "Ничего не выдумывай: чего нет в расшифровке, того нет в конспекте. Сроки пиши словами, "
+    "как их сказали («до пятницы», «в понедельник в 10»), не превращай в даты. "
+    "Не придумывай людей и роли: только имена из разговора, «Я» или «Собеседник»."
+)
+PART_PROMPT = (
+    "Это часть расшифровки длинного созвона. Сожми её в подробные заметки: факты, решения, "
+    "задачи с исполнителями и сроками (сроки — дословно, как сказали), имена. Ничего не выдумывай."
+)
+GROQ_CHUNK = 12000  # символов ≈ 3–4 тыс. токенов: бесплатный Groq пускает 8 тыс. токенов в минуту
+
 TARGET_RATE = 16000
 SPEAKERS = {"mic": "Я", "sys": "Собеседник"}
+NOTES_HINT = ("Запись идёт всё время — расшифровка внизу. Созвон в Zoom, Telegram или Discord: "
+              "после него нажмите «Сделать конспект». «Новый» — начать запись заново.")
+NOTES_DIR = os.path.join(HERE, "notes")
 # Что Whisper выдумывает на шуме и тишине (выучил на субтитрах YouTube)
 HALLUCINATIONS = ("субтитр", "продолжение следует", "спасибо за просмотр", "подписывайтесь")
 
@@ -91,6 +114,17 @@ class PhraseDetector:
             if self.voiced > 0.3:  # щелчки и короткий шум не отправляем — Whisper на них галлюцинирует
                 self.out_q.put((self.source, np.concatenate(self.buf)))
             self.buf, self.active, self.preroll = [], False, []
+
+
+def split_chunks(lines, size):
+    """Режет реплики на куски не длиннее size символов, не разрывая реплику."""
+    chunks, cur = [], ""
+    for line in lines:
+        if cur and len(cur) + len(line) + 1 > size:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    return chunks + [cur] if cur else chunks
 
 
 def to_mono16k(data, channels, rate):
@@ -187,6 +221,8 @@ class App:
         self.transcript = []           # [(speaker, text)]
         self.paused = threading.Event()
         self.auto = True
+        self.tab = "hints"
+        self.notes_busy = False
         self.answer_id = 0
         self.last_other = 0.0
         key_file = os.path.join(HERE, "key.txt")  # ключ можно просто положить в key.txt
@@ -220,27 +256,36 @@ class App:
         head.pack_propagate(False)
         self.dot = tk.Canvas(head, width=int(8 * k), height=int(8 * k), bg=BG, highlightthickness=0)
         self.dot.pack(side="left")
-        title = tk.Label(head, text="Invisible", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 10))
-        title.pack(side="left", padx=(int(8 * k), int(6 * k)))
-        self.status = tk.Label(head, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9))
-        self.status.pack(side="left")
+        self.tab_labels = {}
+        for i, (name, title) in enumerate((("hints", "Подсказки"), ("notes", "Конспект"))):
+            lb = tk.Label(head, text=title, bg=BG, font=("Segoe UI Semibold", 10), cursor="hand2")
+            lb.pack(side="left", padx=(int(10 * k) if i == 0 else int(14 * k), 0))
+            lb.bind("<Button-1>", lambda e, n=name: self.show_tab(n))
+            self.tab_labels[name] = lb
         close = tk.Label(head, text="✕", bg=BG, fg=MUTED, font=("Segoe UI", 10), cursor="hand2")
         close.pack(side="right")
+        self.status = tk.Label(head, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9))
+        self.status.pack(side="right", padx=int(10 * k))
         close.bind("<Button-1>", lambda e: os._exit(0))  # потоки звука не дают выйти обычным путём
         close.bind("<Enter>", lambda e: close.config(fg=TEXT))
         close.bind("<Leave>", lambda e: close.config(fg=MUTED))
-        for w in (head, title, self.status, self.dot):
+        for w in (head, self.status, self.dot):
             w.bind("<Button-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag)
 
         # Кнопки внизу
-        bar = tk.Frame(r, bg=BG)
-        bar.pack(side="bottom", fill="x", padx=int(16 * k), pady=(int(10 * k), int(16 * k)))
-        Pill(bar, "Ответить", self.ask, "primary", k).pack(side="left")
-        self.pause_btn = Pill(bar, "Пауза", self.toggle_pause, "ghost", k)
-        self.pause_btn.pack(side="left", padx=int(8 * k))
-        Pill(bar, "Очистить", self.clear, "ghost", k).pack(side="left")
-        self.auto_btn = Pill(bar, "Авто", self.toggle_auto, "on", k)
+        bars = tk.Frame(r, bg=BG)
+        bars.pack(side="bottom", fill="x", padx=int(16 * k), pady=(int(10 * k), int(16 * k)))
+        self.bars = {"hints": tk.Frame(bars, bg=BG), "notes": tk.Frame(bars, bg=BG)}
+        hb, nb = self.bars["hints"], self.bars["notes"]
+        Pill(hb, "Ответить", self.ask, "primary", k).pack(side="left")
+        Pill(nb, "Сделать конспект", self.make_notes, "primary", k).pack(side="left")
+        self.pause_btns = [Pill(b, "Пауза", self.toggle_pause, "ghost", k) for b in (hb, nb)]
+        for b in self.pause_btns:
+            b.pack(side="left", padx=int(8 * k))
+        Pill(hb, "Очистить", self.clear, "ghost", k).pack(side="left")
+        Pill(nb, "Новый", self.clear, "ghost", k).pack(side="left")
+        self.auto_btn = Pill(hb, "Авто", self.toggle_auto, "on", k)
         self.auto_btn.pack(side="right")
 
         text = dict(bg=BG, relief="flat", bd=0, highlightthickness=0, wrap="word",
@@ -254,8 +299,13 @@ class App:
         self.answer = tk.Text(r, fg=TEXT, font=("Segoe UI", 12), spacing1=int(2 * k),
                               spacing3=int(4 * k), pady=int(4 * k), **text)
         self.answer.tag_config("hint", foreground=DIM, font=("Segoe UI", 11))
-        self.answer.pack(fill="both", expand=True)
         self._write(self.answer, "Ответ появится, когда собеседник договорит.", "hint")
+        self.notes = tk.Text(r, fg=TEXT, font=("Segoe UI", 11), spacing1=int(2 * k),
+                             spacing3=int(4 * k), pady=int(4 * k), **text)
+        self.notes.tag_config("hint", foreground=DIM)
+        self._write(self.notes, NOTES_HINT, "hint")
+        self.pages = {"hints": self.answer, "notes": self.notes}
+        self.show_tab("hints")
 
         grip = tk.Frame(r, bg=BG, width=int(14 * k), height=int(14 * k), cursor="size_nw_se")
         grip.place(relx=1, rely=1, anchor="se")
@@ -280,6 +330,24 @@ class App:
         self.dot.delete("all")
         d = int(self.dot["width"])
         self.dot.create_oval(1, 1, d - 1, d - 1, fill=color, outline=color)
+
+    def show_tab(self, name):
+        self.tab = name
+        for n, lb in self.tab_labels.items():
+            lb.config(fg=TEXT if n == name else DIM)
+        for n in self.pages:
+            self.pages[n].pack_forget()
+            self.bars[n].pack_forget()
+        self.pages[name].pack(fill="both", expand=True)
+        self.bars[name].pack(fill="x")
+
+    @staticmethod
+    def _set(widget, text, *tags):
+        widget.config(state="normal")
+        widget.delete("1.0", "end")
+        widget.config(state="disabled")
+        if text:
+            App._write(widget, text, *tags)
 
     def _drag_start(self, e):
         self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
@@ -310,9 +378,10 @@ class App:
                     self._write(self.log, f"{who}  ", "who")
                     self._write(self.log, text + "\n", "" if who == SPEAKERS["mic"] else "other")
                 elif kind == "answer_reset":
-                    self.answer.config(state="normal")
-                    self.answer.delete("1.0", "end")
-                    self.answer.config(state="disabled")
+                    self._set(self.answer, "")
+                elif kind == "notes":
+                    self._set(self.notes, *val)
+                    self.notes.yview_moveto(0)  # конспект читают сверху
                 elif kind == "answer":
                     aid, text = val
                     if aid == self.answer_id:
@@ -324,11 +393,13 @@ class App:
     def toggle_pause(self):
         if self.paused.is_set():
             self.paused.clear()
-            self.pause_btn.set_style("ghost")
+            for b in self.pause_btns:
+                b.set_style("ghost")
             self._set_status("Слушаю", GREEN)
         else:
             self.paused.set()
-            self.pause_btn.set_style("on")
+            for b in self.pause_btns:
+                b.set_style("on")
             self._set_status("Пауза", AMBER)
 
     def toggle_auto(self):
@@ -337,10 +408,9 @@ class App:
 
     def clear(self):
         self.transcript.clear()
-        for w in (self.log, self.answer):
-            w.config(state="normal")
-            w.delete("1.0", "end")
-            w.config(state="disabled")
+        self._set(self.log, "")
+        self._set(self.answer, "")
+        self._set(self.notes, NOTES_HINT, "hint")
 
     # ---------- Аудио + распознавание ----------
     def _start_audio(self):
@@ -381,7 +451,7 @@ class App:
         while True:
             time.sleep(0.2)
             t = self.last_other
-            if (self.auto and t > answered and not self.paused.is_set()
+            if (self.auto and self.tab == "hints" and t > answered and not self.paused.is_set()
                     and time.time() - t >= AUTO_DELAY and self.audio_q.empty()):
                 answered = t
                 self.ask()
@@ -445,6 +515,52 @@ class App:
             no_key = "authentication" in str(e)
             self.ui_q.put(("answer", (aid, "Нет ключа: вставьте ключ Groq (gsk_…) в файл key.txt "
                                            "рядом с app.py и перезапустите." if no_key else f"Ошибка: {e}")))
+
+    # ---------- Конспект ----------
+    def make_notes(self):
+        if not self.transcript or self.notes_busy:
+            return
+        self.notes_busy = True
+        lines = [f"{w}: {t}" for w, t in self.transcript]
+        threading.Thread(target=self._notes, args=(lines,), daemon=True).start()
+
+    def _notes(self, lines):
+        try:
+            chunks = split_chunks(lines, GROQ_CHUNK if self.groq else 10 ** 9)
+            if len(chunks) == 1:
+                self.ui_q.put(("notes", ("Готовлю конспект…", "hint")))
+                text = self._complete(NOTES_PROMPT, chunks[0])
+            else:  # длинный созвон: сжимаем каждую часть, потом общий конспект
+                parts = []
+                for i, c in enumerate(chunks, 1):
+                    self.ui_q.put(("notes", (f"Готовлю конспект: часть {i} из {len(chunks)}…", "hint")))
+                    parts.append(self._complete(PART_PROMPT, c))
+                text = self._complete(NOTES_PROMPT, "\n\n".join(parts))
+            os.makedirs(NOTES_DIR, exist_ok=True)
+            name = time.strftime("%Y-%m-%d_%H-%M") + ".md"
+            with open(os.path.join(NOTES_DIR, name), "w", encoding="utf-8") as f:
+                f.write(f"# Конспект созвона {time.strftime('%d.%m.%Y %H:%M')}\n\n{text}\n\n"
+                        "## Расшифровка\n\n" + "\n".join(lines) + "\n")
+            self.ui_q.put(("notes", (f"{text}\n\nСохранено в notes\\{name}",)))
+        except Exception as e:
+            if "authentication" in str(e):
+                e = "нет ключа — вставьте ключ Groq (gsk_…) в key.txt и перезапустите"
+            self.ui_q.put(("notes", (f"Не получилось сделать конспект: {e}",)))
+        finally:
+            self.notes_busy = False
+
+    def _complete(self, system, text):
+        user = f"Расшифровка:\n{text}"
+        if self.groq:
+            r = self.groq.with_options(max_retries=8).chat.completions.create(  # 429 ждёт сам
+                model=GROQ_MODEL, reasoning_effort="medium",  # точность важнее скорости
+                include_reasoning=False, max_completion_tokens=3000,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}])
+            return r.choices[0].message.content.strip()
+        r = self.client.beta.messages.create(
+            model=MODEL, max_tokens=16000, betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default", system=system, messages=[{"role": "user", "content": user}])
+        return "".join(b.text for b in r.content if b.type == "text").strip()
 
     def run(self):
         self.root.mainloop()

@@ -7,3 +7,6 @@ key.txt.txt
 .venv/
 __pycache__/
 *.pyc
+
+# личные конспекты созвонов
+notes/

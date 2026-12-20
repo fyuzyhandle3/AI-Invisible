@@ -3,7 +3,7 @@ import queue
 
 import numpy as np
 
-from app import SILENCE_END, TARGET_RATE, PhraseDetector, to_mono16k
+from app import SILENCE_END, TARGET_RATE, PhraseDetector, split_chunks, to_mono16k
 
 # 48 кГц стерео -> 16 кГц моно
 stereo = np.full((4800, 2), [1000, 3000], dtype=np.int16)
@@ -27,4 +27,10 @@ for amp, n in ((0.1, 3), (0.0, 40)):
     for _ in range(n):
         det.feed((amp * np.sin(2 * np.pi * 300 * t)).astype(np.float32))
 assert q.empty()
+# длинный созвон режется на части, реплики целые и ничего не теряется
+lines = [f"Собеседник: реплика {i}" for i in range(100)]
+chunks = split_chunks(lines, 200)
+assert len(chunks) > 1 and all(len(c) <= 200 for c in chunks)
+assert "".join(chunks).splitlines() == lines
+assert split_chunks(lines, 10 ** 9) == ["\n".join(lines) + "\n"] and split_chunks([], 100) == []
 print("OK")
