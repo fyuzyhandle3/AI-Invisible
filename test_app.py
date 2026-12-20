@@ -3,7 +3,7 @@ import queue
 
 import numpy as np
 
-from app import SILENCE_END, TARGET_RATE, PhraseDetector, split_chunks, to_mono16k
+from app import SILENCE_END, TARGET_RATE, PhraseDetector, match_voice, split_chunks, to_mono16k
 
 # 48 кГц стерео -> 16 кГц моно
 stereo = np.full((4800, 2), [1000, 3000], dtype=np.int16)
@@ -33,4 +33,12 @@ chunks = split_chunks(lines, 200)
 assert len(chunks) > 1 and all(len(c) <= 200 for c in chunks)
 assert "".join(chunks).splitlines() == lines
 assert split_chunks(lines, 10 ** 9) == ["\n".join(lines) + "\n"] and split_chunks([], 100) == []
+# голоса: похожие отпечатки — один собеседник, непохожий — новый; короткая фраза нового не заводит
+rng = np.random.default_rng(0)
+unit = lambda v: v / np.linalg.norm(v)
+a, b = unit(rng.normal(size=256)), unit(rng.normal(size=256))
+noisy = lambda v: unit(v + 0.3 * unit(rng.normal(size=256)))
+voices = []
+assert [match_voice(voices, noisy(x)) for x in (a, a, b, a, b)] == [0, 0, 1, 0, 1]
+assert match_voice(voices, unit(rng.normal(size=256)), allow_new=False) in (0, 1) and len(voices) == 2
 print("OK")

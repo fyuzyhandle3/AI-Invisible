@@ -1,7 +1,8 @@
 """
 Invisible AI — живой ИИ-подсказчик для разговоров.
 
-* Слушает микрофон («Я») и звук компьютера («Собеседник», WASAPI loopback).
+* Слушает микрофон («Я») и звук компьютера («Собеседник N», WASAPI loopback);
+  разных собеседников различает по отпечатку голоса.
 * Распознаёт речь локально (faster-whisper).
 * Когда собеседник договорил, Claude даёт подсказку/ответ в окне.
 * Окно исключено из захвата экрана (SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE):
@@ -18,6 +19,8 @@ import tkinter.font as tkfont
 
 import numpy as np
 import pyaudiowpatch as pyaudio
+import sherpa_onnx
+import urllib.request
 import anthropic
 import groq
 from PIL import Image, ImageDraw, ImageTk
@@ -51,7 +54,7 @@ CONTEXT_LINES = 40     # сколько последних реплик отда
 
 SYSTEM_PROMPT = (
     "Ты — незаметный помощник в живом разговоре. Тебе приходит расшифровка "
-    "разговора: «Я» — пользователь, «Собеседник» — другой человек. Расшифровка "
+    "разговора: «Я» — пользователь, «Собеседник 1», «Собеседник 2»… — другие люди, различённые по голосу автоматически. Расшифровка "
     "автоматическая и может содержать ошибки распознавания. "
     "Помоги пользователю ответить на последнюю реплику собеседника: дай короткий "
     "готовый ответ, который можно сказать вслух, и, если полезно, 2–4 ключевых "
@@ -61,7 +64,7 @@ SYSTEM_PROMPT = (
 
 NOTES_PROMPT = (
     "Сделай конспект созвона по автоматической расшифровке (в ней бывают ошибки распознавания). "
-    "«Я» — пользователь, «Собеседник» — все остальные участники. Пиши кратко, на языке разговора, "
+    "«Я» — пользователь, «Собеседник 1», «Собеседник 2»… — другие участники (различены по голосу автоматически, это может ошибаться; если по смыслу видно имя собеседника, пиши имя). Пиши кратко, на языке разговора, "
     "строго по разделам:\n"
     "Тема — одной строкой.\n"
     "О чём договорились — пункты.\n"
@@ -71,7 +74,7 @@ NOTES_PROMPT = (
     "Без вступлений. Обычный текст без Markdown: без звёздочек и решёток, пункты начинай с «• ». "
     "Ничего не выдумывай: чего нет в расшифровке, того нет в конспекте. Сроки пиши словами, "
     "как их сказали («до пятницы», «в понедельник в 10»), не превращай в даты. "
-    "Не придумывай людей и роли: только имена из разговора, «Я» или «Собеседник»."
+    "Не придумывай людей и роли: только имена из разговора, «Я» или «Собеседник N»."
 )
 PART_PROMPT = (
     "Это часть расшифровки длинного созвона. Сожми её в подробные заметки: факты, решения, "
@@ -85,6 +88,25 @@ NOTES_HINT = ("Запись идёт всё время — расшифровк�
               "после него нажмите «Сделать конспект». «Новый» — начать запись заново.")
 NOTES_DIR = os.path.join(HERE, "notes")
 # Что Whisper выдумывает на шуме и тишине (выучил на субтитрах YouTube)
+VOICE_MODEL = os.path.join(HERE, "models", "voice.onnx")
+VOICE_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+             "speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx")
+VOICE_SIM = float(os.environ.get("IAI_VOICE_SIM", "0.6"))  # порог «тот же голос»: выше — строже
+
+
+def match_voice(voices, e, sim=VOICE_SIM, allow_new=True):
+    """Номер голоса для отпечатка e (единичный вектор); новый голос — новый номер.
+    voices — суммы отпечатков каждого голоса, обновляются на месте."""
+    if voices:
+        scores = [v @ e / np.linalg.norm(v) for v in voices]
+        i = int(np.argmax(scores))
+        if scores[i] >= sim or not allow_new:
+            voices[i] = voices[i] + e
+            return i
+    voices.append(e.copy())
+    return len(voices) - 1
+
+
 HALLUCINATIONS = ("субтитр", "продолжение следует", "спасибо за просмотр", "подписывайтесь")
 
 
@@ -225,6 +247,7 @@ class App:
         self.notes_busy = False
         self.answer_id = 0
         self.last_other = 0.0
+        self.voices = []               # отпечатки голосов собеседников
         key_file = os.path.join(HERE, "key.txt")  # ключ можно просто положить в key.txt
         key = open(key_file, encoding="utf-8").read().strip() if os.path.exists(key_file) else None
         self.client = anthropic.Anthropic(api_key=key or None)
@@ -408,6 +431,7 @@ class App:
 
     def clear(self):
         self.transcript.clear()
+        self.voices = []
         self._set(self.log, "")
         self._set(self.answer, "")
         self._set(self.notes, NOTES_HINT, "hint")
@@ -430,6 +454,7 @@ class App:
         self.ui_q.put(("status", ("Загрузка", GREY)))
         compute = "float16" if WHISPER_DEVICE == "cuda" else "int8"
         model = WhisperModel(WHISPER_SIZE, device=WHISPER_DEVICE, compute_type=compute)
+        voice = self._voice_extractor()
         if getattr(self, "streams", None):  # не затираем ошибку звука
             self.ui_q.put(("status", ("Слушаю", GREEN)))
         while True:
@@ -440,10 +465,30 @@ class App:
             if len(text) < 2 or any(h in text.lower() for h in HALLUCINATIONS):
                 continue
             who = SPEAKERS[source]
+            if source == "sys" and voice:
+                st = voice.create_stream()
+                st.accept_waveform(TARGET_RATE, audio)
+                st.input_finished()
+                e = np.array(voice.compute(st))
+                # по фразе короче секунды голос не узнать надёжно — нового собеседника не заводим
+                n = match_voice(self.voices, e / np.linalg.norm(e), allow_new=len(audio) >= TARGET_RATE)
+                who = f"{who} {n + 1}"
             self.transcript.append((who, text))
             self.ui_q.put(("line", (who, text)))
             if source == "sys":
                 self.last_other = time.time()
+
+    def _voice_extractor(self):
+        """Модель отпечатков голоса (26 МБ, скачивается один раз). Нет — все просто «Собеседник»."""
+        try:
+            if not os.path.exists(VOICE_MODEL):
+                os.makedirs(os.path.dirname(VOICE_MODEL), exist_ok=True)
+                urllib.request.urlretrieve(VOICE_URL, VOICE_MODEL + ".part")
+                os.replace(VOICE_MODEL + ".part", VOICE_MODEL)
+            return sherpa_onnx.SpeakerEmbeddingExtractor(
+                sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=VOICE_MODEL, num_threads=2))
+        except Exception:
+            return None
 
     # ---------- ИИ ----------
     def _auto_loop(self):
